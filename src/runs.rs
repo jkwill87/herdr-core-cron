@@ -5,13 +5,15 @@ use crate::error::{Error, Result};
 use crate::hc::{self, Event, Terminal};
 use crate::paths;
 use crate::session;
-use crate::state::{self, Run, Status, Trigger};
+use crate::state::{self, Run, State, Status, Trigger};
 use crate::template::{self, Automation};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 /// A run that never reports status by then has failed to start.
 pub const START_GRACE_MS: i64 = 5 * 60_000;
+
+const NO_STATUS: &str = "agent never reported status";
 
 /// Wall-clock milliseconds since the epoch.
 pub fn now_ms() -> i64 {
@@ -165,7 +167,7 @@ pub fn overdue(run: &Run, now: i64) -> Option<(End, bool)> {
         return Some((
             End {
                 status: Status::Failed,
-                detail: Some("agent never reported status".into()),
+                detail: Some(NO_STATUS.into()),
             },
             false,
         ));
@@ -186,6 +188,18 @@ fn find_session(name: &str, run: &Run) -> Option<String> {
     )
 }
 
+/// A run failed only for a slow first status, still the newest of `name` with nothing
+/// running since and inside its timeout. A late status puts it back to running.
+fn revivable(s: &State, name: &str, run: &Run, now: i64) -> bool {
+    // Past the timeout, reopening would only let the deadline check kill a live session.
+    now < run.started_at + timeout_min(run) * 60_000
+        && run.status == Status::Failed
+        && !run.saw_status
+        && run.detail.as_deref() == Some(NO_STATUS)
+        && !s.running(name)
+        && s.last_with_terminal(name).is_some_and(|r| r.id == run.id)
+}
+
 /// Applies a terminal update to whichever running run it belongs to. Returns whether
 /// anything changed.
 pub fn apply(t: &Terminal) -> Result<bool> {
@@ -193,11 +207,18 @@ pub fn apply(t: &Terminal) -> Result<bool> {
         return Ok(false);
     };
     let snapshot = state::read();
-    let Some((name, run)) = snapshot.find(id).filter(|(_, r)| r.is_running()) else {
+    let now = now_ms();
+    let Some((name, run)) = snapshot
+        .find(id)
+        .filter(|(n, r)| r.is_running() || revivable(&snapshot, n, r, now))
+    else {
         return Ok(false);
     };
     let mut seen = run.clone();
     let ended = observe(&mut seen, t);
+    if !run.is_running() && !seen.saw_status {
+        return Ok(false);
+    }
     // The session scan reads the agent's files, so it runs before the lock is taken.
     let session = match &ended {
         Some(e) if e.status == Status::Done && run.session.is_none() => find_session(name, run),
@@ -205,10 +226,14 @@ pub fn apply(t: &Terminal) -> Result<bool> {
     };
     let now = now_ms();
     state::update(|s| {
-        let Some(run) = s.find_mut(id).filter(|r| r.is_running()) else {
+        let revive = seen.saw_status && s.find(id).is_some_and(|(n, r)| revivable(s, n, r, now));
+        let Some(run) = s.find_mut(id).filter(|r| r.is_running() || revive) else {
             return false;
         };
         let before = run.clone();
+        if revive {
+            run.reopen();
+        }
         run.saw_status |= seen.saw_status;
         run.saw_working |= seen.saw_working;
         if let Some(e) = ended {
@@ -438,6 +463,29 @@ mod tests {
                 detail: Some("dialog".into())
             })
         );
+    }
+
+    #[test]
+    fn only_the_newest_silent_failure_is_revivable() {
+        let silent = |id: &str| Run {
+            id: id.into(),
+            terminal: Some(format!("t-{id}")),
+            ..Run::ended("a", 0, Trigger::Cron, Status::Failed, NO_STATUS, 1)
+        };
+        let mut s = State::default();
+        s.record("a", silent("old"));
+        s.record("a", silent("new"));
+        let in_time = START_GRACE_MS + 1;
+        assert!(revivable(&s, "a", &s.runs["a"][0], in_time));
+        assert!(!revivable(&s, "a", &s.runs["a"][1], in_time));
+        let past_timeout = template::DEFAULT_TIMEOUT * 60_000;
+        assert!(!revivable(&s, "a", &s.runs["a"][0], past_timeout));
+
+        let mut other = silent("new");
+        other.detail = Some("agent reported an error".into());
+        let mut s2 = State::default();
+        s2.record("a", other);
+        assert!(!revivable(&s2, "a", &s2.runs["a"][0], in_time));
     }
 
     #[test]

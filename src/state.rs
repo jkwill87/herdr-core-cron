@@ -167,6 +167,13 @@ impl Run {
         }
     }
 
+    /// Puts an ended run back to running.
+    pub fn reopen(&mut self) {
+        self.status = Status::Running;
+        self.detail = None;
+        self.ended_at = None;
+    }
+
     /// How long it ran, once it has ended.
     pub fn duration_ms(&self) -> Option<i64> {
         Some(self.ended_at? - self.started_at)
