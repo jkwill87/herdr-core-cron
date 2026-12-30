@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Automations",
+  "overlay": { "kind": "dialog", "width": 520, "height": 640 },
+  "palette": [
+    {
+      "title": "Automations",
+      "command": "mod.open",
+      "args": { "name": "herdr-core-cron" },
+      "words": "hcc cron schedule"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run lint
+      - run: mise run test
+      - name: Check mod syntax
+        if: matrix.os == 'ubuntu-latest'
+        run: for f in mod/*.js; do node --check --input-type=module < "$f"; done
+      - name: Check install.sh
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck install.sh

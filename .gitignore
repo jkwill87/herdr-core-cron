@@ -1,0 +1,7 @@
+/target
+/scratch
+mod/**/*.d.ts
+*.log
+.claude/
+# Real automations live in ~/.config/herdr-core/templates, never here.
+*.local.md
