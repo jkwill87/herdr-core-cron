@@ -43,12 +43,34 @@ pub struct Terminal {
 
 /// One OSC 7501 record.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(from = "StatusRepr")]
 pub struct Status {
     /// idle, working, done, blocked or error.
     pub state: String,
     /// The agent's own words, like "trust this folder".
     pub msg: Option<String>,
+}
+
+/// hc sends a status as an object or as the bare word.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StatusRepr {
+    Word(String),
+    Full {
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+}
+
+impl From<StatusRepr> for Status {
+    fn from(r: StatusRepr) -> Self {
+        match r {
+            StatusRepr::Word(state) => Status { state, msg: None },
+            StatusRepr::Full { state, msg } => Status { state, msg },
+        }
+    }
 }
 
 /// Whether a template's first message went in.
@@ -65,6 +87,11 @@ impl Terminal {
     /// The program is still running.
     pub fn is_live(&self) -> bool {
         self.state == "live"
+    }
+
+    /// On another host, like `node/t2z`. That host's hcc keeps its run records.
+    pub fn is_remote(&self) -> bool {
+        self.address.contains('/')
     }
 
     /// The agent's status word, or "".
@@ -155,14 +182,15 @@ pub fn get(address: &str) -> Result<Option<Terminal>> {
     }
 }
 
-/// Every hcc terminal, finished ones too.
+/// Every hcc terminal on this host, finished ones too.
 pub fn list() -> Result<Vec<Terminal>> {
     #[derive(Deserialize)]
     struct Listing {
         terminals: Vec<Terminal>,
     }
     let label = format!("{LABEL}=1");
-    Ok(call_json::<Listing>(&["ls", "--all", "--label", &label])?.terminals)
+    let all = call_json::<Listing>(&["ls", "--all", "--label", &label])?.terminals;
+    Ok(all.into_iter().filter(|t| !t.is_remote()).collect())
 }
 
 /// Starts template `name` in `cwd` in the background, labelled for tracking.
@@ -313,6 +341,17 @@ mod tests {
         let missed = r#"{"method":"missed","params":{"seq":9,"terminals":[]}}"#;
         assert!(matches!(parse_event(missed), Some(Event::Snapshot(ts)) if ts.is_empty()));
         assert!(parse_event("not json").is_none());
+    }
+
+    #[test]
+    fn status_is_an_object_or_a_word() {
+        let t: Terminal =
+            serde_json::from_str(r#"{"status":{"app":"codex","state":"done"}}"#).unwrap();
+        assert_eq!(t.status_word(), "done");
+        let t: Terminal = serde_json::from_str(r#"{"status":"working"}"#).unwrap();
+        assert_eq!(t.status_word(), "working");
+        let t: Terminal = serde_json::from_str(r#"{"status":null}"#).unwrap();
+        assert_eq!(t.status_word(), "");
     }
 
     #[test]
